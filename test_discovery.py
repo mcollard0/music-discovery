@@ -405,6 +405,38 @@ class DiscoveryTests(unittest.TestCase):
         info_fallback = find_video(network, track_remix_fallback)
         self.assertEqual(info_fallback["id"], "remix1")
 
+    def test_prefix_title_match_accepts_hurt_me_again_and_prefers_exact_title(self):
+        track = {"artist": "mimify", "title": "hurt me"}
+        prefix_entry = {"id": "4k0ykdOUTw8", "title": "MIMIFY - Hurt Me Again (Original Mix)", "channel": "MIMIFY", "duration": 496}
+        collab_channel_entry = {"id": "unbL822LGIs", "title": "MIMIFY - Lost Without You (Original Mix)", "channel": "MIMIFY and 3 more", "duration": 548}
+        exact_entry = {"id": "wAKOuDeD2DM", "title": "MIMIFY - Heartless Me (Original Mix)", "channel": "MIMIFY", "duration": 494}
+        self.assertTrue(recording_matches(prefix_entry, track))
+        self.assertTrue(recording_matches(collab_channel_entry, {"artist": "mimify", "title": "Lost Without You (Original Mix)"}))
+        self.assertTrue(recording_matches(exact_entry, {"artist": "mimify", "title": "heartless me"}))
+        # Exact match beats prefix match when both exist (e.g. 'heartless' vs 'Heartless Me' and 'Heartless')
+        exact_heartless = {"id": "uQvaVcLWB48", "title": "MIMIFY - Heartless (Original Mix)", "channel": "MIMIFY", "duration": 532}
+        network = Mock()
+        network.config = {"minimum_duration": 60, "maximum_duration": 900, "youtube_search_results": 10}
+        network.yt.side_effect = [
+            json.dumps({"entries": [exact_entry, exact_heartless]}),
+            json.dumps({**exact_heartless, "webpage_url": "https://www.youtube.com/watch?v=uQvaVcLWB48"}),
+        ]
+        info = find_video(network, {"artist": "mimify", "title": "heartless"})
+        self.assertEqual(info["id"], "uQvaVcLWB48")
+
+    def test_wildcard_artist_accepts_first_match_and_extracts_artist(self):
+        track = {"artist": "auto", "title": "Herringbone"}
+        entry = {"id": "-qEpcBDv1lE", "title": "BiG AL & Phasen - Herringbone (Original Mix)", "channel": "GNTLMN", "duration": 383}
+        network = Mock()
+        network.config = {"minimum_duration": 60, "maximum_duration": 900, "youtube_search_results": 10}
+        network.yt.side_effect = [
+            json.dumps({"entries": [entry]}),
+            json.dumps({**entry, "webpage_url": "https://www.youtube.com/watch?v=-qEpcBDv1lE"}),
+        ]
+        info = find_video(network, track)
+        self.assertEqual(info["id"], "-qEpcBDv1lE")
+        self.assertEqual(track["artist"], "BiG AL & Phasen")
+
     def test_trusted_official_channel_accepts_requested_remix(self):
         info = {"title": "Modestep - Another Day (Ft. Popeska) (xKore Remix) (Official Video)",
                 "channel": "UKF Dubstep", "duration": 259}

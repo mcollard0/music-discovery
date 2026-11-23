@@ -387,7 +387,7 @@ class Network:
 
     def yt(self, arguments, timeout=300):
         self.pace()
-        command = [self.config["yt_dlp"], "--ignore-config", "--no-playlist", "--no-progress",
+        command = [self.config["yt_dlp"], "--ignore-config", "--no-playlist", "--no-progress", "--no-cache-dir",
                    "--sleep-requests", str(self.config["request_delay"]), "--socket-timeout", "30",
                    "--retries", "3", "--fragment-retries", "3", *arguments]
         result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
@@ -496,6 +496,52 @@ def artist_matches(candidate, wanted):
     return False
 
 
+def clean_recording_title(raw_title):
+    title_without_featured_artist = re.sub(r"[\[(]\s*(?:ft\.?|feat\.?|featuring)\s+[^)\]]*[\])]", " ", raw_title or "", flags=re.IGNORECASE)
+    cleaned = re.sub(r"\b(official music video|official video|official audio|music video|lyric video|lyrics|audio|hd|hq|4k|visualizer|original mix|remix|radio edit)\b",
+                     " ", matching_title(title_without_featured_artist))
+    return " ".join(cleaned.split())
+
+
+def title_match_rank(info, track):
+    """0 for exact song title match, 1 for word-boundary prefix match (e.g. 'hurt me' -> 'Hurt Me Again')."""
+    wanted = matching_title(track.get("title", ""))
+    artist = normalize(track.get("artist", ""))
+    if info.get("track") and matching_title(info["track"]) == wanted:
+        return 0
+    raw_title = info.get("title", "")
+    cleaned = clean_recording_title(raw_title)
+    featured_suffixes = (" ft ", " feat ", " featuring ")
+    for expected in (artist + " " + wanted, wanted + " " + artist, wanted):
+        if cleaned == expected or any(cleaned.startswith(expected + suffix) for suffix in featured_suffixes):
+            return 0
+    if " - " in raw_title:
+        lead_artist, _, rest_title = raw_title.partition(" - ")
+        rest_cleaned = clean_recording_title(rest_title)
+        if artist_matches(lead_artist, artist) and (rest_cleaned == wanted or any(rest_cleaned.startswith(wanted + suffix) for suffix in featured_suffixes)):
+            return 0
+    return 1
+
+
+def wildcard_artist(artist):
+    return normalize(artist or "") in ("", "auto", "unknown", "any", "first match")
+
+
+def extract_video_artist(info, fallback="Unknown Artist"):
+    if info.get("artist"):
+        return str(info["artist"]).strip()
+    if info.get("artists") and isinstance(info["artists"], list):
+        return ", ".join(str(a).strip() for a in info["artists"] if str(a).strip())
+    raw_title = info.get("title") or ""
+    if " - " in raw_title:
+        lead = raw_title.partition(" - ")[0].strip()
+        if lead:
+            return lead
+    raw_channel = info.get("channel") or info.get("uploader") or ""
+    lead_channel = re.sub(r"(?i)\s*-\s*topic\s*$", "", re.split(r"(?i)\s+and\s+(?:\d+\s+more\b|\S+)", raw_channel, maxsplit=1)[0]).strip()
+    return lead_channel or fallback
+
+
 def recording_matches(info, track, trusted_channels=DEFAULT_TRUSTED_OFFICIAL_CHANNELS):
     if info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming", "post_live"):
         return False
@@ -508,6 +554,7 @@ def recording_matches(info, track, trusted_channels=DEFAULT_TRUSTED_OFFICIAL_CHA
     raw_full = normalize(raw_title)
     wanted_full = normalize(track["title"])
     artist = normalize(track["artist"])
+    is_wildcard = wildcard_artist(track.get("artist"))
     excluded = ("cover", "karaoke", "nightcore", "sped up", "slowed", "reaction", "tutorial", "dj set", "full album")
     if any(word in title and word not in wanted for word in excluded):
         return False
@@ -520,33 +567,47 @@ def recording_matches(info, track, trusted_channels=DEFAULT_TRUSTED_OFFICIAL_CHA
         return False
     if "radio edit" in wanted_full and "radio edit" not in raw_full:
         return False
-    if info.get("track") and matching_title(info["track"]) == wanted:
+    if "alternative mix" in wanted_full and "alternative mix" not in raw_full and not is_wildcard:
+        return False
+    if is_wildcard:
+        cleaned = clean_recording_title(raw_title)
+        if " - " in raw_title:
+            rest_cleaned = clean_recording_title(raw_title.partition(" - ")[2])
+            if rest_cleaned == wanted or rest_cleaned.startswith(wanted + " ") or wanted in rest_cleaned:
+                return True
+        return cleaned == wanted or cleaned.startswith(wanted + " ") or wanted in cleaned or any(w in cleaned for w in wanted.split() if len(w) >= 4)
+    if info.get("track"):
+        track_title = matching_title(info["track"])
         artists = normalize(info.get("artist") or info.get("artists") and " ".join(info["artists"]) or "")
-        if artist_matches(artists, artist):
+        if artist_matches(artists, artist) and (track_title == wanted or track_title.startswith(wanted + " ")):
             return True
-    # Explicit artist/title credit with only conventional video/mix suffixes is acceptable.
-    title_without_featured_artist = re.sub(r"[\[(]\s*(?:ft\.?|feat\.?|featuring)\s+[^)\]]*[\])]", " ", raw_title, flags=re.IGNORECASE)
-    cleaned = re.sub(r"\b(official music video|official video|official audio|music video|lyric video|lyrics|audio|hd|hq|4k|visualizer|original mix|remix|radio edit)\b",
-                     " ", matching_title(title_without_featured_artist))
-    cleaned = " ".join(cleaned.split())
+    # Explicit artist/title credit with conventional video/mix suffixes or word-boundary prefix match is acceptable.
+    cleaned = clean_recording_title(raw_title)
     featured_suffixes = (" ft ", " feat ", " featuring ")
     title_ok = False
     for expected in (artist + " " + wanted, wanted + " " + artist, wanted):
         if cleaned == expected or any(cleaned.startswith(expected + suffix) for suffix in featured_suffixes):
             title_ok = True
             break
+    if not title_ok and cleaned.startswith(artist + " " + wanted + " "):
+        extra_words = cleaned[len(artist + " " + wanted):].split()
+        if 1 <= len(extra_words) <= 2:
+            title_ok = True
     if not title_ok and " - " in raw_title:
         lead_artist, _, rest_title = raw_title.partition(" - ")
-        rest_without_feat = re.sub(r"[\[(]\s*(?:ft\.?|feat\.?|featuring)\s+[^)\]]*[\])]", " ", rest_title, flags=re.IGNORECASE)
-        rest_cleaned = " ".join(re.sub(r"\b(official music video|official video|official audio|music video|lyric video|lyrics|audio|hd|hq|4k|visualizer|original mix|remix|radio edit)\b",
-                                       " ", matching_title(rest_without_feat)).split())
-        if artist_matches(lead_artist, artist) and (rest_cleaned == wanted or any(rest_cleaned.startswith(wanted + suffix) for suffix in featured_suffixes)):
-            title_ok = True
+        rest_cleaned = clean_recording_title(rest_title)
+        if artist_matches(lead_artist, artist):
+            if rest_cleaned == wanted or any(rest_cleaned.startswith(wanted + suffix) for suffix in featured_suffixes):
+                title_ok = True
+            elif rest_cleaned.startswith(wanted + " ") and 1 <= len(rest_cleaned[len(wanted):].split()) <= 2:
+                title_ok = True
     if not title_ok:
         return False
-    channel = normalize(info.get("channel") or info.get("uploader") or "")
+    raw_channel = info.get("channel") or info.get("uploader") or ""
+    lead_channel = re.split(r"(?i)\s+and\s+(?:\d+\s+more\b|\S+)", raw_channel, maxsplit=1)[0]
+    channel = normalize(lead_channel)
     trusted = {normalize(channel_name) for channel_name in trusted_channels}
-    if channel in trusted:
+    if channel in trusted or normalize(raw_channel) in trusted:
         return True
     channel_core = " ".join(w for w in channel.split() if w not in ("topic", "vevo", "official"))
     return artist_matches(channel, artist) and ("topic" in channel or "vevo" in channel or artist_matches(channel_core, artist) and len(channel_core.split()) == len(artist.split()))
@@ -554,6 +615,7 @@ def recording_matches(info, track, trusted_channels=DEFAULT_TRUSTED_OFFICIAL_CHA
 
 def find_video(network, track):
     trusted_channels = network.config.get("trusted_official_channels", DEFAULT_TRUSTED_OFFICIAL_CHANNELS)
+    is_wildcard = wildcard_artist(track.get("artist"))
     if track.get("url"):
         info = json.loads(network.yt(["--skip-download", "--dump-single-json", track["url"]]))
         if not recording_matches(info, track, trusted_channels):
@@ -562,30 +624,40 @@ def find_video(network, track):
         search_results = network.config.get("youtube_search_results", DEFAULT_YOUTUBE_SEARCH_RESULTS)
         if not isinstance(search_results, int) or search_results < 1:
             raise ValueError("youtube_search_results must be a positive integer")
-        queries = (f'ytsearch{search_results}:{track["artist"]} {track["title"]} official audio',
-                   f'ytsearch{search_results}:{track["artist"]} {track["title"]}')
+        if is_wildcard:
+            queries = (f'ytsearch{search_results}:{track["title"]} EDM official audio',
+                       f'ytsearch{search_results}:{track["title"]} official audio',
+                       f'ytsearch{search_results}:{track["title"]}')
+        else:
+            queries = (f'ytsearch{search_results}:{track["artist"]} {track["title"]} official audio',
+                       f'ytsearch{search_results}:{track["artist"]} {track["title"]}')
         info = None
         for query in queries:
             result = json.loads(network.yt(["--flat-playlist", "--skip-download", "--dump-single-json", query]))
             entries = [e for e in result.get("entries", [])
                        if (not e.get("duration") or network.config["minimum_duration"] <= e["duration"] <= network.config["maximum_duration"])
                        and recording_matches(e, track, trusted_channels)]
-            entries.sort(key=lambda e: mix_preference(e, track))
+            if not is_wildcard:
+                entries.sort(key=lambda e: (title_match_rank(e, track), mix_preference(e, track)))
             for entry in entries:
                 url = entry.get("webpage_url") or entry.get("url") or f'https://www.youtube.com/watch?v={entry["id"]}'
                 candidate = json.loads(network.yt(["--skip-download", "--dump-single-json", url]))
+                if not (network.config["minimum_duration"] <= (candidate.get("duration") or 0) <= network.config["maximum_duration"]):
+                    continue
                 if recording_matches(candidate, track, trusted_channels):
-                    if mix_preference(candidate, track) == 0:
+                    if is_wildcard or (title_match_rank(candidate, track), mix_preference(candidate, track)) == (0, 0):
                         info = candidate
                         break
-                    if info is None:
+                    if info is None or (title_match_rank(candidate, track), mix_preference(candidate, track)) < (title_match_rank(info, track), mix_preference(info, track)):
                         info = candidate
-            if info is not None:
+            if info is not None and (is_wildcard or title_match_rank(info, track) == 0):
                 break
         if info is None:
             raise ValueError(f"No unambiguous official recording in the first {search_results} search results")
     if not network.config["minimum_duration"] <= info["duration"] <= network.config["maximum_duration"]:
         raise ValueError("Recording duration is outside song limits")
+    if is_wildcard:
+        track["artist"] = extract_video_artist(info, track.get("artist") or "Unknown Artist")
     track["url"] = info["webpage_url"]
     track["video_id"] = info["id"]
     return info
@@ -743,6 +815,7 @@ def run(config, args):
                         continue
                     if not verified:
                         find_video(network, track)
+                        key = identity(track["artist"], track["title"])
                     state.remember(track, "eligible")
                     if args.dry_run:
                         processed.append(track)
@@ -795,9 +868,11 @@ def request_dir(config):
 def validate_request_item(item, default_artist=None, default_category=None, default_dry_run=False):
     if not isinstance(item, dict):
         raise ValueError("request item is not a JSON object")
-    artist = item.get("artist") if item.get("artist") is not None else default_artist
+    raw_artist = item.get("artist") if item.get("artist") is not None else default_artist
+    if raw_artist is None and ("requests" in item or default_artist is not None):
+        raw_artist = default_artist
     title = item.get("title")
-    for field, value in (("artist", artist), ("title", title)):
+    for field, value in (("artist", raw_artist), ("title", title)):
         if not isinstance(value, str) or not value.strip() or len(value) > REQUEST_FIELD_MAX:
             raise ValueError(f"request {field} must be 1-{REQUEST_FIELD_MAX} characters")
     category = item.get("category", default_category)
@@ -806,7 +881,7 @@ def validate_request_item(item, default_artist=None, default_category=None, defa
     dry_run = item.get("dry_run", default_dry_run)
     if not isinstance(dry_run, bool):
         raise ValueError("request dry_run must be true or false")
-    return {"artist": artist.strip(), "title": title.strip(), "category": category, "dry_run": dry_run}
+    return {"artist": raw_artist.strip(), "title": title.strip(), "category": category, "dry_run": dry_run}
 
 
 def read_request(path):
@@ -853,15 +928,20 @@ def read_request(path):
 def request_outcome(config, track, code, report):
     """Summarize a single-song run as outcome + detail for the requester."""
     counts = (report.get("summary") or {}).get("counts") or {}
+    processed_item = (report.get("processed") or [{}])[0]
+    effective_artist = processed_item.get("artist") or track["artist"]
+    effective_title = processed_item.get("title") or track["title"]
     row = None
     database = Path(config["state_dir"]) / "history.sqlite3"
     if database.exists():
         with contextlib.closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
             db.row_factory = sqlite3.Row
-            row = db.execute("SELECT status,detail,path,url,retry_at FROM tracks WHERE artist_key=? AND title_key=?",
-                             (normalize(track["artist"]), normalize(track["title"]))).fetchone()
-    result = {"returncode": code, "stop_reason": report.get("stop_reason"),
-              "path": row["path"] if row else None, "url": (report.get("processed") or [{}])[0].get("url") or (row["url"] if row else None)}
+            row = db.execute("SELECT artist,title,status,detail,path,url,retry_at FROM tracks WHERE artist_key=? AND title_key=?",
+                             (normalize(effective_artist), normalize(effective_title))).fetchone()
+    result = {"artist": row["artist"] if row and row["artist"] else effective_artist,
+              "title": row["title"] if row and row["title"] else effective_title,
+              "returncode": code, "stop_reason": report.get("stop_reason"),
+              "path": row["path"] if row else None, "url": processed_item.get("url") or (row["url"] if row else None)}
     if not report:
         return {**result, "outcome": "error", "detail": "music discovery produced no report"}
     if counts.get("added"):

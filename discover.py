@@ -39,9 +39,12 @@ FAILED_CANDIDATE_RETRY_SECONDS = 7 * 86400
 DEFAULT_YOUTUBE_SEARCH_RESULTS = 10
 DEFAULT_TRUSTED_OFFICIAL_CHANNELS = ("UKF Dubstep",)
 REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
-REQUEST_MAX_BYTES = 4096
+REQUEST_MAX_BYTES = 8 * 1024
 REQUEST_FIELD_MAX = 200
 REQUEST_RESULT_RETENTION_SECONDS = 7 * 86400
+MUSICBRAINZ_MAX_RETRIES = 4
+MUSICBRAINZ_RETRY_INITIAL_DELAY_SECONDS = 1.1
+MUSICBRAINZ_RETRY_BACKOFF_FACTOR = 3
 
 
 class StopRun(RuntimeError):
@@ -447,8 +450,18 @@ def metadata(network, track):
         def escape(text):
             return re.sub(r'([+\-&|!(){}\[\]^"~*?:\\/])', r'\\\1', text)
         query = f'recording:"{escape(track["title"])}" AND artist:"{escape(track["artist"])}"'
-        data = network.get("https://musicbrainz.org/ws/2/recording/",
-                           params={"query": query, "fmt": "json", "limit": 10}).json()
+        for retry in range(MUSICBRAINZ_MAX_RETRIES + 1):
+            try:
+                data = network.get("https://musicbrainz.org/ws/2/recording/",
+                                   params={"query": query, "fmt": "json", "limit": 10}).json()
+                break
+            except requests.HTTPError as exc:
+                if getattr(exc.response, "status_code", None) != 503 or retry == MUSICBRAINZ_MAX_RETRIES:
+                    raise
+                delay = MUSICBRAINZ_RETRY_INITIAL_DELAY_SECONDS * MUSICBRAINZ_RETRY_BACKOFF_FACTOR ** retry
+                LOG.warning("MusicBrainz returned HTTP 503; retrying in %s seconds (%s/%s)",
+                            delay, retry + 1, MUSICBRAINZ_MAX_RETRIES)
+                time.sleep(delay)
         matches = []
         for recording in data.get("recordings", []):
             artists = [a.get("artist", {}).get("name", "") for a in recording.get("artist-credit", []) if isinstance(a, dict)]
@@ -804,10 +817,10 @@ def run(config, args):
                     else:
                         try:
                             metadata(network, track)
-                        except requests.RequestException:
+                        except requests.RequestException as exc:
                             if track.get("category") in ("80s", "90s"):  # only decade checks need MusicBrainz
                                 raise
-                            LOG.warning("MusicBrainz unavailable; continuing without optional recording/year tags")
+                            LOG.warning("MusicBrainz unavailable; continuing without optional recording/year tags: %s", exc)
                     if catalog.contains(track):
                         state.remember(track, "owned", retry=30 * 86400)
                         summary["already_present"].append(summary_track(track))

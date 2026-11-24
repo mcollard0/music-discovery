@@ -8,9 +8,9 @@ import requests
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
-from discover import Catalog, DiskCatalog, FAILED_CANDIDATE_RETRY_SECONDS, Network, State, StopRun, candidates, download, find_video, identity, metadata, new_summary, process_requests, recording_matches, run, safe_name, send_telegram_summary, telegram_message
+from discover import Catalog, DiskCatalog, FAILED_CANDIDATE_RETRY_SECONDS, Network, REQUEST_MAX_BYTES, State, StopRun, candidates, download, find_video, identity, metadata, new_summary, process_requests, read_request, recording_matches, run, safe_name, send_telegram_summary, telegram_message
 from lyrics_bridge import has_sidecar
 
 
@@ -218,6 +218,16 @@ class DiscoveryTests(unittest.TestCase):
         state_dir = self.root / "state"
         (state_dir / "requests").mkdir(parents=True)
         return {"state_dir": str(state_dir), "timezone": "America/Chicago"}, state_dir / "requests"
+
+    def test_read_request_accepts_8_kib_and_rejects_larger_files(self):
+        request = self.root / "batch.json"
+        body = b'{"artist":"Artist","title":"Song"}'
+        request.write_bytes(body + b" " * (REQUEST_MAX_BYTES - len(body)))
+        self.assertEqual(REQUEST_MAX_BYTES, 8 * 1024)
+        self.assertEqual(read_request(request)["title"], "Song")
+        request.write_bytes(request.read_bytes() + b" ")
+        with self.assertRaisesRegex(ValueError, "request is too large"):
+            read_request(request)
 
     def test_process_requests_runs_each_song_and_answers_every_request(self):
         config, requests_dir = self.request_config()
@@ -465,6 +475,28 @@ class DiscoveryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             metadata(network, {"artist": "Artist", "title": "Unknown", "category": "80s"})
         state.db.close()
+
+    def test_musicbrainz_retries_http_503_with_exponential_backoff(self):
+        state = State(self.root, "America/Chicago")
+        retry_response = Mock(status_code=503)
+        retry_error = requests.HTTPError("MusicBrainz unavailable", response=retry_response)
+        network = Mock()
+        network.state = state
+        network.get.side_effect = [
+            retry_error,
+            retry_error,
+            retry_error,
+            retry_error,
+            Mock(json=Mock(return_value={"recordings": [{"id": "recording-id", "title": "Song",
+                "artist-credit": [{"artist": {"name": "Artist"}}], "first-release-date": "2025-01-01"}]})),
+        ]
+        track = {"artist": "Artist", "title": "Song", "category": None}
+        with patch("discover.time.sleep") as sleep:
+            metadata(network, track)
+        self.assertEqual(track["recording"], "recording-id")
+        self.assertEqual(network.get.call_count, 5)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1.1 * 3 ** retry for retry in range(4)])
+        state.close()
 
     def test_lyrics_bridge_preserves_timed_sidecars(self):
         track = self.root / "Song.mp3"

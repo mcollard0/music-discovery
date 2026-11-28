@@ -395,10 +395,12 @@ class Network:
                    "--retries", "3", "--fragment-retries", "3", *arguments]
         result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
         if result.returncode:
+            stderr = result.stderr[-1800:].strip()
+            LOG.warning("yt-dlp failed with exit code %s: %s", result.returncode, stderr or "(no stderr output)")
             if "429" in result.stderr or "Too Many Requests" in result.stderr:
                 self.state.set_setting("cooldown", time.time() + 3600)
                 raise StopRun("yt-dlp rate limited; stopped for one hour")
-            raise RuntimeError(result.stderr[-1800:])
+            raise RuntimeError(stderr or f"yt-dlp exited with code {result.returncode} without stderr output")
         return result.stdout
 
 
@@ -555,6 +557,27 @@ def extract_video_artist(info, fallback="Unknown Artist"):
     return lead_channel or fallback
 
 
+def artist_owned_channel(raw_channel, artist):
+    """Accept bounded artist-channel variants without treating labels as artist-owned."""
+    channel = normalize(raw_channel)
+    channel_core = " ".join(word for word in channel.split() if word not in ("topic", "vevo", "official"))
+
+    def exact_owner(value):
+        return artist_matches(value, artist) and len(value.split()) == len(artist.split())
+
+    if exact_owner(channel_core):
+        return True
+    without_alias = normalize(re.sub(r"\([^)]*\)", " ", raw_channel))
+    aliasless_core = " ".join(word for word in without_alias.split() if word not in ("topic", "vevo", "official"))
+    if aliasless_core != channel_core and exact_owner(aliasless_core):
+        return True
+    if not artist.startswith("dj ") and channel_core.startswith("dj ") and exact_owner(channel_core[3:]):
+        return True
+    compact_artist = artist.replace(" ", "")
+    compact_channel = channel_core.replace(" ", "")
+    return compact_channel in (compact_artist, compact_artist + "tv", compact_artist + "music", compact_artist + "official")
+
+
 def recording_matches(info, track, trusted_channels=DEFAULT_TRUSTED_OFFICIAL_CHANNELS):
     if info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming", "post_live"):
         return False
@@ -622,8 +645,9 @@ def recording_matches(info, track, trusted_channels=DEFAULT_TRUSTED_OFFICIAL_CHA
     trusted = {normalize(channel_name) for channel_name in trusted_channels}
     if channel in trusted or normalize(raw_channel) in trusted:
         return True
-    channel_core = " ".join(w for w in channel.split() if w not in ("topic", "vevo", "official"))
-    return artist_matches(channel, artist) and ("topic" in channel or "vevo" in channel or artist_matches(channel_core, artist) and len(channel_core.split()) == len(artist.split()))
+    if "topic" in channel or "vevo" in channel:
+        return artist_matches(channel, artist)
+    return artist_owned_channel(lead_channel, artist)
 
 
 def find_video(network, track):

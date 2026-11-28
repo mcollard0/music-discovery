@@ -82,6 +82,16 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(state.counts()["requests"], 4)
         state.close()
 
+    def test_yt_dlp_failure_logs_return_code_and_stderr(self):
+        state = State(self.root, "America/Chicago")
+        config = {"yt_dlp": "yt-dlp", "max_run_requests": 2, "daily_requests": 100, "request_delay": 0, "user_agent": "test"}
+        result = Mock(returncode=2, stdout="", stderr="ERROR: requested format is not available")
+        with patch("discover.subprocess.run", return_value=result), self.assertLogs("music-discovery", "WARNING") as logs:
+            with self.assertRaisesRegex(RuntimeError, "requested format is not available"):
+                Network(config, state).yt(["https://example.invalid/video"])
+        self.assertIn("yt-dlp failed with exit code 2: ERROR: requested format is not available", logs.output[0])
+        state.close()
+
     def test_song_limit_overrides_config_and_skips_do_not_use_success_goal(self):
         state_dir = self.root / "state"
         config = {"state_dir": str(state_dir), "timezone": "America/Chicago", "songs_per_run": 2,
@@ -377,6 +387,20 @@ class DiscoveryTests(unittest.TestCase):
         self.assertFalse(recording_matches({**info, "title": "MIMIFY - I Waited too Long Slowed"}, track))
         self.assertTrue(recording_matches({"title": "a-ha - Take On Me (Official Video)", "channel": "a-ha", "duration": 240},
                                           {"artist": "a-ha", "title": "Take On Me"}))
+
+    def test_artist_owned_channel_variants_are_accepted(self):
+        cases = (
+            ({"artist": "D-Block & S-te-Fan", "title": "Kingdom"},
+             {"title": "D-Block & S-te-Fan - Kingdom (Official Video)", "channel": "D-Block & S-te-Fan (DBSTF)", "duration": 240}),
+            ({"artist": "The Prophet", "title": "Recession"},
+             {"title": "The Prophet - Recession (Official Video)", "channel": "DJ The Prophet", "duration": 240}),
+            ({"artist": "The Cranberries", "title": "When You're Gone"},
+             {"title": "The Cranberries - When You're Gone (Official Video)", "channel": "TheCranberriesTV", "duration": 240}),
+        )
+        for track, info in cases:
+            with self.subTest(channel=info["channel"]):
+                self.assertTrue(recording_matches(info, track))
+
     def test_video_search_accepts_featured_artists_and_uses_configured_depth(self):
         track = {"artist": "Modestep", "title": "Another Day", "category": "edm"}
         entry = {"id": "s53hi2NrOik", "title": "Modestep - Another Day ft. Popeska", "channel": "ModestepVEVO", "duration": 264}

@@ -1,4 +1,18 @@
 {
+  "remarks": {
+    "purpose": "This object documents the example only; the application ignores it.",
+    "songs_per_run": "Successful downloads targeted by each run. Skipped, owned, and failed candidates do not count.",
+    "max_candidate_checks": "Maximum fresh candidate records examined in one run.",
+    "max_run_requests": "Maximum Last.fm, MusicBrainz, and yt-dlp invocations in one run.",
+    "daily_requests": "Maximum Last.fm, MusicBrainz, and yt-dlp invocations across one local calendar day.",
+    "request_delay_sec": "Minimum delay in seconds between application requests; yt-dlp also receives this value.",
+    "download_delay_min_sec": "Minimum randomized delay in seconds before yt-dlp downloads.",
+    "download_delay_max_sec": "Maximum randomized delay in seconds before yt-dlp downloads; it must be at least download_delay_min_sec.",
+    "minimum_duration_sec": "Shortest accepted recording and decoded-audio duration in seconds.",
+    "maximum_duration_sec": "Longest accepted recording and decoded-audio duration in seconds.",
+    "trusted_official_channels": "Manually reviewed third-party publisher channels. Artist, Topic, and VEVO channels are recognized separately.",
+    "youtube_search_results": "Number of YouTube results examined for each search query."
+  },
   "media_root": "/srv/media/music",
   "media_mount": "/srv/media",
   "jellyfin_database": "/var/lib/jellyfin/data/jellyfin.db",
@@ -9,13 +23,13 @@
   "max_candidate_checks": 200,
   "max_run_requests": 400,
   "daily_requests": 800,
-  "request_delay": 3,
-  "download_delay_min": 30,
-  "download_delay_max": 60,
+  "request_delay_sec": 3,
+  "download_delay_min_sec": 30,
+  "download_delay_max_sec": 60,
   "minimum_free_gib": 5,
   "maximum_file_mib": 100,
-  "minimum_duration": 60,
-  "maximum_duration": 900,
+  "minimum_duration_sec": 60,
+  "maximum_duration_sec": 900,
   "youtube_search_results": 10,
   "trusted_official_channels": [
     "UKF Dubstep"

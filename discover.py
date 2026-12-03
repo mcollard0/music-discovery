@@ -32,6 +32,8 @@ from mutagen import MutagenError
 from mutagen.easyid3 import EasyID3
 from mutagen.mp3 import MP3
 
+from config_loader import load_config
+
 LOG = logging.getLogger("music-discovery")
 CATEGORIES = ("edm", "80s", "90s")
 TELEGRAM_MESSAGE_LIMIT = 4096
@@ -41,6 +43,9 @@ DEFAULT_TRUSTED_OFFICIAL_CHANNELS = ("UKF Dubstep",)
 REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 REQUEST_MAX_BYTES = 8 * 1024
 REQUEST_FIELD_MAX = 200
+REQUEST_URL_MAX = 2048
+REQUEST_MATCH_MAX = 10
+ARTIST_BATCH_MAX_SONGS = 100
 REQUEST_RESULT_RETENTION_SECONDS = 7 * 86400
 MUSICBRAINZ_MAX_RETRIES = 4
 MUSICBRAINZ_RETRY_INITIAL_DELAY_SECONDS = 1.1
@@ -354,6 +359,7 @@ class Network:
     def __init__(self, config, state):
         self.config, self.state = config, state
         self.requests = 0
+        self.manual_add = False
         self.session = requests.Session()
         self.session.headers["User-Agent"] = config["user_agent"]
 
@@ -361,14 +367,15 @@ class Network:
         until = float(self.state.setting("cooldown"))
         if until > time.time():
             raise StopRun("Provider cooldown is still active")
-        if self.requests >= self.config["max_run_requests"]:
+        if not self.manual_add and self.requests >= self.config["max_run_requests"]:
             raise StopRun("Run request ceiling reached")
-        self.state.reserve("requests", self.config["daily_requests"])
+        if not self.manual_add:
+            self.state.reserve("requests", self.config["daily_requests"])
         self.requests += 1
         delay = float(self.state.setting("next_request")) - time.time()
         if delay > 0:
             time.sleep(delay)
-        self.state.set_setting("next_request", time.time() + self.config["request_delay"])
+        self.state.set_setting("next_request", time.time() + self.config["request_delay_sec"])
 
     def get(self, url, **kwargs):
         self.pace()
@@ -391,7 +398,7 @@ class Network:
     def yt(self, arguments, timeout=300):
         self.pace()
         command = [self.config["yt_dlp"], "--ignore-config", "--no-playlist", "--no-progress", "--no-cache-dir",
-                   "--sleep-requests", str(self.config["request_delay"]), "--socket-timeout", "30",
+                   "--sleep-requests", str(self.config["request_delay_sec"]), "--socket-timeout", "30",
                    "--retries", "3", "--fragment-retries", "3", *arguments]
         result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
         if result.returncode:
@@ -538,6 +545,12 @@ def title_match_rank(info, track):
     return 1
 
 
+def possible_recording_entry(info, track, trusted_channels):
+    """Keep strict matches plus exact-title flat results whose artist credits require a full metadata fetch."""
+    return recording_matches(info, track, trusted_channels) or (
+        not wildcard_artist(track.get("artist")) and title_match_rank(info, track) == 0)
+
+
 def wildcard_artist(artist):
     return normalize(artist or "") in ("", "auto", "unknown", "any", "first match")
 
@@ -619,9 +632,10 @@ def recording_matches(info, track, trusted_channels=DEFAULT_TRUSTED_OFFICIAL_CHA
             return True
     # Explicit artist/title credit with conventional video/mix suffixes or word-boundary prefix match is acceptable.
     cleaned = clean_recording_title(raw_title)
+    cleaned_wanted = clean_recording_title(track["title"])
     featured_suffixes = (" ft ", " feat ", " featuring ")
     title_ok = False
-    for expected in (artist + " " + wanted, wanted + " " + artist, wanted):
+    for expected in (artist + " " + cleaned_wanted, cleaned_wanted + " " + artist, cleaned_wanted):
         if cleaned == expected or any(cleaned.startswith(expected + suffix) for suffix in featured_suffixes):
             title_ok = True
             break
@@ -650,12 +664,151 @@ def recording_matches(info, track, trusted_channels=DEFAULT_TRUSTED_OFFICIAL_CHA
     return artist_owned_channel(lead_channel, artist)
 
 
-def find_video(network, track):
+def video_match_summary(info, track, preserve_candidate_artist=False):
+    artist = extract_video_artist(info, track.get("artist") or "Unknown Artist")
+    if not preserve_candidate_artist and not wildcard_artist(track.get("artist")) and not artist_matches(artist, track["artist"]):
+        artist = track["artist"]
+    title = str(info.get("track") or info.get("title") or track["title"]).strip()
+    if " - " in title:
+        lead, _, remainder = title.partition(" - ")
+        if artist_matches(lead, artist):
+            title = remainder.strip()
+    return {"artist": artist, "title": title or track["title"], "url": info["webpage_url"], "video_id": info["id"]}
+
+
+def select_video(track, info):
+    if wildcard_artist(track.get("artist")):
+        track["artist"] = extract_video_artist(info, track.get("artist") or "Unknown Artist")
+    track["url"] = info["webpage_url"]
+    track["video_id"] = info["id"]
+    return info
+
+
+def video_matches(network, track):
     trusted_channels = network.config.get("trusted_official_channels", DEFAULT_TRUSTED_OFFICIAL_CHANNELS)
     is_wildcard = wildcard_artist(track.get("artist"))
     if track.get("url"):
         info = json.loads(network.yt(["--skip-download", "--dump-single-json", track["url"]]))
         if not recording_matches(info, track, trusted_channels):
+            raise ValueError("Explicit URL does not match artist/title/version and official channel")
+        if not network.config["minimum_duration_sec"] <= info.get("duration", 0) <= network.config["maximum_duration_sec"]:
+            raise ValueError("Recording duration is outside song limits")
+        info["webpage_url"] = info.get("webpage_url") or track["url"]
+        return [info]
+    search_results = network.config.get("youtube_search_results", DEFAULT_YOUTUBE_SEARCH_RESULTS)
+    if not isinstance(search_results, int) or search_results < 1:
+        raise ValueError("youtube_search_results must be a positive integer")
+    if is_wildcard:
+        queries = (f'ytsearch{search_results}:{track["title"]} EDM official audio',
+                   f'ytsearch{search_results}:{track["title"]} official audio',
+                   f'ytsearch{search_results}:{track["title"]}')
+    else:
+        queries = (f'ytsearch{search_results}:{track["artist"]} {track["title"]} official audio',
+                   f'ytsearch{search_results}:{track["artist"]} {track["title"]}')
+    matches = []
+    seen = set()
+    for query_index, query in enumerate(queries):
+        result = json.loads(network.yt(["--flat-playlist", "--skip-download", "--dump-single-json", query]))
+        entries = [e for e in result.get("entries", [])
+                   if (not e.get("duration") or network.config["minimum_duration_sec"] <= e["duration"] <= network.config["maximum_duration_sec"])
+                   and possible_recording_entry(e, track, trusted_channels)]
+        if not is_wildcard:
+            entries.sort(key=lambda e: (title_match_rank(e, track), mix_preference(e, track)))
+        for entry_index, entry in enumerate(entries):
+            url = entry.get("webpage_url") or entry.get("url") or f'https://www.youtube.com/watch?v={entry["id"]}'
+            candidate = json.loads(network.yt(["--skip-download", "--dump-single-json", url]))
+            if not (network.config["minimum_duration_sec"] <= (candidate.get("duration") or 0) <= network.config["maximum_duration_sec"]):
+                continue
+            if not recording_matches(candidate, track, trusted_channels):
+                continue
+            candidate["webpage_url"] = candidate.get("webpage_url") or url
+            key = candidate.get("id") or candidate["webpage_url"]
+            if key in seen:
+                continue
+            seen.add(key)
+            rank = (0, query_index, entry_index) if is_wildcard else (
+                title_match_rank(candidate, track), query_index, mix_preference(candidate, track), entry_index)
+            matches.append((rank, candidate))
+    return [candidate for _, candidate in sorted(matches, key=lambda item: item[0])]
+
+
+def review_video_candidates(network, track):
+    """Return the first bounded search candidates for human review, retaining their source metadata."""
+    search_results = network.config.get("youtube_search_results", DEFAULT_YOUTUBE_SEARCH_RESULTS)
+    if not isinstance(search_results, int) or search_results < 1:
+        raise ValueError("youtube_search_results must be a positive integer")
+    query = f'ytsearch{search_results}:{track["artist"]} {track["title"]} official audio'
+    result = json.loads(network.yt(["--flat-playlist", "--skip-download", "--dump-single-json", query]))
+    summaries = []
+    seen = set()
+    for entry in result.get("entries", []):
+        url = entry.get("webpage_url") or entry.get("url") or f'https://www.youtube.com/watch?v={entry["id"]}'
+        entry["webpage_url"] = url
+        summary = video_match_summary(entry, track, preserve_candidate_artist=True)
+        key = entry.get("id") or url
+        if key not in seen:
+            seen.add(key)
+            summaries.append(summary)
+            if len(summaries) == REQUEST_MATCH_MAX:
+                break
+    return summaries
+
+
+def artist_tracks(network, artist, count):
+    """Find verified tracks credited to artist from direct YouTube searches, ordered by available view count."""
+    search_results = min(100, max(15, count * 4))
+    found, seen, keys = [], set(), set()
+    for query in (f'ytsearch{search_results}:"{artist} -"', f'ytsearch{search_results}:{artist}'):
+        print(f"Searching {search_results} YouTube results for {artist}...", flush=True)
+        result = json.loads(network.yt(["--flat-playlist", "--skip-download", "--dump-single-json", query]))
+        for entry in result.get("entries", []):
+            video_id = entry.get("id")
+            if not video_id or video_id in seen or not isinstance(entry.get("duration"), (int, float)):
+                continue
+            seen.add(video_id)
+            print(f"Checking {len(seen)}/{search_results * 2}: {entry.get('title', video_id)}", flush=True)
+            url = entry.get("webpage_url") or entry.get("url") or f"https://www.youtube.com/watch?v={video_id}"
+            try:
+                candidate = json.loads(network.yt(["--skip-download", "--dump-single-json", url], timeout=60))
+            except (RuntimeError, subprocess.SubprocessError, ValueError):
+                LOG.info("Skipping inaccessible artist-search candidate %s", video_id)
+                continue
+            if not network.config["minimum_duration_sec"] <= (candidate.get("duration") or 0) <= network.config["maximum_duration_sec"]:
+                LOG.info("Rejected artist-search candidate %s: duration outside limits", video_id)
+                continue
+            credits = candidate.get("artists") or [candidate.get("artist", "")]
+            raw_title = str(candidate.get("title") or "")
+            title_artist = raw_title.partition(" - ")[0]
+            channel = str(candidate.get("channel") or candidate.get("uploader") or "")
+            credited = any(artist_matches(str(credit), artist) for credit in credits)
+            artist_owned = artist_matches(title_artist, artist) or artist_owned_channel(channel, normalize(artist))
+            if not credited and not artist_owned:
+                LOG.info("Rejected artist-search candidate %s: credits %s do not match %s", video_id, credits, artist)
+                continue
+            title = str(candidate.get("track") or candidate.get("title") or "").strip()
+            if " - " in title:
+                lead, _, remainder = title.partition(" - ")
+                if artist_matches(lead, artist):
+                    title = remainder.strip()
+            track = {"artist": artist, "title": title, "category": None,
+                     "url": candidate.get("webpage_url") or url, "video_id": candidate.get("id")}
+            key = identity(track["artist"], track["title"])
+            if not title or key in keys or not recording_matches(candidate, track, network.config.get("trusted_official_channels", DEFAULT_TRUSTED_OFFICIAL_CHANNELS)):
+                LOG.info("Rejected artist-search candidate %s: title=%r duplicate=%s official_match=%s", video_id, title, key in keys, bool(title) and recording_matches(candidate, track, network.config.get("trusted_official_channels", DEFAULT_TRUSTED_OFFICIAL_CHANNELS)))
+                continue
+            keys.add(key)
+            track["view_count"] = candidate.get("view_count") or entry.get("view_count") or 0
+            found.append(track)
+    print(f"Found {len(found)} verified candidates for {artist}; ordering by views.", flush=True)
+    return sorted(found, key=lambda track: track["view_count"], reverse=True)
+
+
+def find_video(network, track, selected_candidate=False):
+    trusted_channels = network.config.get("trusted_official_channels", DEFAULT_TRUSTED_OFFICIAL_CHANNELS)
+    is_wildcard = wildcard_artist(track.get("artist"))
+    if track.get("url"):
+        info = json.loads(network.yt(["--skip-download", "--dump-single-json", track["url"]]))
+        if not selected_candidate and not recording_matches(info, track, trusted_channels):
             raise ValueError("Explicit URL does not match artist/title/version and official channel")
     else:
         search_results = network.config.get("youtube_search_results", DEFAULT_YOUTUBE_SEARCH_RESULTS)
@@ -672,14 +825,14 @@ def find_video(network, track):
         for query in queries:
             result = json.loads(network.yt(["--flat-playlist", "--skip-download", "--dump-single-json", query]))
             entries = [e for e in result.get("entries", [])
-                       if (not e.get("duration") or network.config["minimum_duration"] <= e["duration"] <= network.config["maximum_duration"])
-                       and recording_matches(e, track, trusted_channels)]
+                       if (not e.get("duration") or network.config["minimum_duration_sec"] <= e["duration"] <= network.config["maximum_duration_sec"])
+                       and possible_recording_entry(e, track, trusted_channels)]
             if not is_wildcard:
                 entries.sort(key=lambda e: (title_match_rank(e, track), mix_preference(e, track)))
             for entry in entries:
                 url = entry.get("webpage_url") or entry.get("url") or f'https://www.youtube.com/watch?v={entry["id"]}'
                 candidate = json.loads(network.yt(["--skip-download", "--dump-single-json", url]))
-                if not (network.config["minimum_duration"] <= (candidate.get("duration") or 0) <= network.config["maximum_duration"]):
+                if not (network.config["minimum_duration_sec"] <= (candidate.get("duration") or 0) <= network.config["maximum_duration_sec"]):
                     continue
                 if recording_matches(candidate, track, trusted_channels):
                     if is_wildcard or (title_match_rank(candidate, track), mix_preference(candidate, track)) == (0, 0):
@@ -691,13 +844,9 @@ def find_video(network, track):
                 break
         if info is None:
             raise ValueError(f"No unambiguous official recording in the first {search_results} search results")
-    if not network.config["minimum_duration"] <= info["duration"] <= network.config["maximum_duration"]:
+    if not network.config["minimum_duration_sec"] <= info["duration"] <= network.config["maximum_duration_sec"]:
         raise ValueError("Recording duration is outside song limits")
-    if is_wildcard:
-        track["artist"] = extract_video_artist(info, track.get("artist") or "Unknown Artist")
-    track["url"] = info["webpage_url"]
-    track["video_id"] = info["id"]
-    return info
+    return select_video(track, info)
 
 
 def ensure_media(config):
@@ -735,14 +884,14 @@ def download(network, track):
     with tempfile.TemporaryDirectory(prefix="song-", dir=staging) as temporary:
         network.yt(["--format", "bestaudio/best", "--extract-audio", "--audio-format", "mp3",
                     "--audio-quality", "0", "--max-filesize", f'{config["maximum_file_mib"]}M',
-                    "--sleep-interval", str(config["download_delay_min"]),
-                    "--max-sleep-interval", str(config["download_delay_max"]),
+                    "--sleep-interval", str(config["download_delay_min_sec"]),
+                    "--max-sleep-interval", str(config["download_delay_max_sec"]),
                     "--output", str(Path(temporary) / "audio.%(ext)s"), track["url"]], timeout=900)
         audio = Path(temporary) / "audio.mp3"
         if not audio.is_file() or not 0 < audio.stat().st_size <= config["maximum_file_mib"] * 1024 ** 2:
             raise ValueError("Downloaded MP3 is missing or exceeds size limit")
         media = MP3(audio, ID3=EasyID3)
-        if not config["minimum_duration"] <= media.info.length <= config["maximum_duration"]:
+        if not config["minimum_duration_sec"] <= media.info.length <= config["maximum_duration_sec"]:
             raise ValueError("Decoded audio duration is outside song limits")
         if media.tags is None:
             media.add_tags()
@@ -776,9 +925,18 @@ def download(network, track):
 
 
 def run(config, args):
+    youtube_search_results = getattr(args, "youtube_search_results", None)
+    if youtube_search_results is not None:
+        config = {**config, "youtube_search_results": youtube_search_results}
+    artist_song_count = getattr(args, "artist_songs", None)
+    if artist_song_count is not None:
+        config = {**config, "songs_per_run": artist_song_count}
     song_limit = getattr(args, "song_limit", None)
     if song_limit is not None:
         config = {**config, "songs_per_run": song_limit}
+    manual_add = bool(args.artist) and not args.dry_run
+    if manual_add and artist_song_count is None:
+        config = {**config, "songs_per_run": 1}
     with contextlib.closing(State(config["state_dir"], config["timezone"], "preview" if args.dry_run else "download")) as state, \
          (Path(config["state_dir"]) / "run.lock").open("a") as lock:
         try:
@@ -800,9 +958,16 @@ def run(config, args):
                 if not marker.exists() and not pending.exists():
                     handoff(state, dict(row), row["path"])
         network = Network(config, state)
-        source = [{"artist": args.artist, "title": args.title, "category": args.category, "url": args.url}] if args.artist else itertools.chain(state.ready_tracks(), candidates(network))
+        network.manual_add = manual_add
+        if artist_song_count is not None:
+            source = artist_tracks(network, args.artist, artist_song_count)
+        elif args.artist:
+            source = [{"artist": args.artist, "title": args.title, "category": args.category, "url": args.url}]
+        else:
+            source = itertools.chain(state.ready_tracks(), candidates(network))
         processed = []
         summary = new_summary()
+        selection = None
         checked = 0
         seen = set()
         target = state.remaining(config["songs_per_run"])
@@ -822,10 +987,10 @@ def run(config, args):
                     summary["already_present"].append(summary_track(track))
                     LOG.info("Already owned: %s — %s", track["artist"], track["title"])
                     continue
-                if previous and previous["retry_at"] > time.time() and not args.retry:
+                if previous and previous["retry_at"] > time.time() and not args.retry and not getattr(args, "select_matches", False):
                     state.record_attempt(track, "deferred", "Recent attempt is still in its retry window")
                     continue
-                ceiling = min(args.candidate_limit or config["max_candidate_checks"], config["max_candidate_checks"])
+                ceiling = target if artist_song_count is not None else (1 if manual_add else min(args.candidate_limit or config["max_candidate_checks"], config["max_candidate_checks"]))
                 if checked >= ceiling:
                     stop_reason = "candidate_work_ceiling"
                     break
@@ -833,7 +998,7 @@ def run(config, args):
                 checked += 1
                 summary["searched"].append(summary_track(track))
                 try:
-                    verified = not args.url and previous and previous["status"] == "eligible" and previous["payload"] and previous["updated"] > time.time() - 86400
+                    verified = not getattr(args, "select_matches", False) and not args.url and previous and previous["status"] == "eligible" and previous["payload"] and previous["updated"] > time.time() - 86400
                     if verified:
                         # Keep this invocation's category: a cached payload may carry a chart or older default category.
                         track.update({k: v for k, v in json.loads(previous["payload"]).items() if k not in ("category", "source_tag")})
@@ -851,7 +1016,26 @@ def run(config, args):
                         LOG.info("Existing MusicBrainz recording: %s — %s", track["artist"], track["title"])
                         continue
                     if not verified:
-                        find_video(network, track)
+                        if getattr(args, "select_matches", False) and not args.url:
+                            matches = video_matches(network, track)
+                            if not matches:
+                                review_matches = review_video_candidates(network, track)
+                                if not review_matches:
+                                    raise ValueError(f"No unambiguous official recording in the first {network.config.get('youtube_search_results', DEFAULT_YOUTUBE_SEARCH_RESULTS)} search results")
+                                selection = {"artist": track["artist"], "title": track["title"], "matches": review_matches}
+                                stop_reason = "selection_required"
+                                break
+                            if len(matches) > 1:
+                                selection = {"artist": track["artist"], "title": track["title"],
+                                             "matches": [video_match_summary(match, track) for match in matches[:REQUEST_MATCH_MAX]]}
+                                stop_reason = "selection_required"
+                                break
+                            select_video(track, matches[0])
+                        else:
+                            if getattr(args, "selected_candidate", False):
+                                find_video(network, track, selected_candidate=True)
+                            else:
+                                find_video(network, track)
                         key = identity(track["artist"], track["title"])
                     state.remember(track, "eligible")
                     if args.dry_run:
@@ -883,6 +1067,8 @@ def run(config, args):
                   "target_this_run": target, "checked_this_run": checked, "stop_reason": stop_reason,
                   "daily": state.counts(), "processed": processed,
                   "summary": {"counts": summary_counts(summary), "added": summary["added"]}}
+        if selection:
+            report["selection"] = selection
         atomic_json(state.directory / "last-run.json", report)
         if args.telegram_summary:
             report["telegram_summary"] = {"requested": True,
@@ -891,7 +1077,9 @@ def run(config, args):
         print(json.dumps(report, ensure_ascii=False))
         if isinstance(getattr(args, "report", None), dict):
             args.report.update(report)
-        if args.artist and not processed and not catalog.contains(source[0]) and not disk.contains(source[0]):
+        if selection:
+            return 0
+        if args.artist and artist_song_count is None and not processed and not catalog.contains(source[0]) and not disk.contains(source[0]):
             row = state.track(source[0])
             if not row or row["status"] != "downloaded" or not row["path"] or not Path(row["path"]).is_file():
                 return 1
@@ -902,7 +1090,20 @@ def request_dir(config):
     return Path(config.get("request_dir") or Path(config["state_dir"]) / "requests")
 
 
-def validate_request_item(item, default_artist=None, default_category=None, default_dry_run=False):
+def validate_request_url(value):
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip() or len(value) > REQUEST_URL_MAX:
+        raise ValueError(f"request url must be 1-{REQUEST_URL_MAX} characters")
+    from urllib.parse import urlparse
+    parsed = urlparse(value.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("request url must be an absolute HTTP(S) URL")
+    return value.strip()
+
+
+def validate_request_item(item, default_artist=None, default_category=None, default_dry_run=False, default_select_matches=False,
+                          default_selected_candidate=False):
     if not isinstance(item, dict):
         raise ValueError("request item is not a JSON object")
     raw_artist = item.get("artist") if item.get("artist") is not None else default_artist
@@ -918,7 +1119,19 @@ def validate_request_item(item, default_artist=None, default_category=None, defa
     dry_run = item.get("dry_run", default_dry_run)
     if not isinstance(dry_run, bool):
         raise ValueError("request dry_run must be true or false")
-    return {"artist": raw_artist.strip(), "title": title.strip(), "category": category, "dry_run": dry_run}
+    select_matches = item.get("select_matches", default_select_matches)
+    if not isinstance(select_matches, bool):
+        raise ValueError("request select_matches must be true or false")
+    selected_candidate = item.get("selected_candidate", default_selected_candidate)
+    if not isinstance(selected_candidate, bool):
+        raise ValueError("request selected_candidate must be true or false")
+    url = validate_request_url(item.get("url"))
+    if url and select_matches:
+        raise ValueError("request url and select_matches cannot be used together")
+    if selected_candidate and not url:
+        raise ValueError("request selected_candidate requires url")
+    return {"artist": raw_artist.strip(), "title": title.strip(), "category": category, "dry_run": dry_run,
+            "url": url, "select_matches": select_matches, "selected_candidate": selected_candidate}
 
 
 def read_request(path):
@@ -936,29 +1149,49 @@ def read_request(path):
             raise ValueError("request list must not be empty")
         items = [validate_request_item(item) for item in request]
         return {"artist": items[0]["artist"], "title": items[0]["title"], "dry_run": items[0]["dry_run"],
-                "category": items[0]["category"], "requests": items}
+                "category": items[0]["category"], "url": items[0]["url"], "select_matches": items[0]["select_matches"],
+                "selected_candidate": items[0]["selected_candidate"],
+                "requests": items}
     if not isinstance(request, dict):
         raise ValueError("request is not a JSON object")
+    if "artist_song_count" in request:
+        artist, count = request.get("artist"), request.get("artist_song_count")
+        if not isinstance(artist, str) or not artist.strip() or len(artist) > REQUEST_FIELD_MAX:
+            raise ValueError(f"request artist must be 1-{REQUEST_FIELD_MAX} characters")
+        if not isinstance(count, int) or isinstance(count, bool) or not 1 <= count <= ARTIST_BATCH_MAX_SONGS:
+            raise ValueError(f"request artist_song_count must be 1-{ARTIST_BATCH_MAX_SONGS}")
+        if any(key in request for key in ("title", "titles", "requests", "url", "select_matches", "selected_candidate")):
+            raise ValueError("artist batch cannot include title, url, or selection fields")
+        if not isinstance(request.get("dry_run", False), bool):
+            raise ValueError("request dry_run must be true or false")
+        return {**request, "artist": artist.strip(), "artist_song_count": count, "dry_run": request.get("dry_run", False)}
     if not isinstance(request.get("dry_run", False), bool):
         raise ValueError("request dry_run must be true or false")
     if request.get("category") not in (None, *CATEGORIES):
         raise ValueError("request category is not supported")
+    if not isinstance(request.get("select_matches", False), bool):
+        raise ValueError("request select_matches must be true or false")
     default_artist = request.get("artist") if isinstance(request.get("artist"), str) else None
     default_category = request.get("category")
     default_dry_run = request.get("dry_run", False)
+    default_select_matches = request.get("select_matches", False)
+    default_selected_candidate = request.get("selected_candidate", False)
     if "requests" in request:
         raw_items = request.get("requests")
         if not isinstance(raw_items, list) or not raw_items:
             raise ValueError("request requests must be a non-empty list")
-        items = [validate_request_item(item, default_artist, default_category, default_dry_run) for item in raw_items]
+        items = [validate_request_item(item, default_artist, default_category, default_dry_run, default_select_matches,
+                                       default_selected_candidate) for item in raw_items]
         return {**request, "artist": items[0]["artist"], "title": items[0]["title"], "requests": items}
     if "titles" in request:
         raw_titles = request.get("titles")
         if not isinstance(raw_titles, list) or not raw_titles:
             raise ValueError("request titles must be a non-empty list")
-        items = [validate_request_item({"title": t}, default_artist, default_category, default_dry_run) for t in raw_titles]
+        items = [validate_request_item({"title": t}, default_artist, default_category, default_dry_run, default_select_matches,
+                                       default_selected_candidate) for t in raw_titles]
         return {**request, "artist": items[0]["artist"], "title": items[0]["title"], "requests": items}
-    item = validate_request_item(request, default_artist, default_category, default_dry_run)
+    item = validate_request_item(request, default_artist, default_category, default_dry_run, default_select_matches,
+                                 default_selected_candidate)
     return {**request, **item}
 
 
@@ -981,6 +1214,8 @@ def request_outcome(config, track, code, report):
               "path": row["path"] if row else None, "url": processed_item.get("url") or (row["url"] if row else None)}
     if not report:
         return {**result, "outcome": "error", "detail": "music discovery produced no report"}
+    if report.get("selection"):
+        return {**result, "outcome": "selection_required", "detail": "", "matches": report["selection"]["matches"]}
     if counts.get("added"):
         return {**result, "outcome": "added", "detail": ""}
     if counts.get("already_present"):
@@ -1014,16 +1249,36 @@ def process_requests(config):
         result = {"id": path.stem, "started_at": started}
         try:
             request = read_request(path)
+            if request.get("artist_song_count") is not None:
+                args = argparse.Namespace(dry_run=request["dry_run"], artist=request["artist"], title=None, category=None,
+                                          url=None, retry=False, candidate_limit=None, song_limit=None, telegram_summary=False,
+                                          wait_for_lock=True, report={}, select_matches=False, selected_candidate=False,
+                                          youtube_search_results=None, artist_songs=request["artist_song_count"])
+                code = run(config, args)
+                counts = (args.report.get("summary") or {}).get("counts") or {}
+                result.update({"artist": request["artist"], "artist_song_count": request["artist_song_count"],
+                               "requested_at": request.get("requested_at"), "dry_run": request["dry_run"],
+                               "returncode": code, "outcome": "artist_batch",
+                               "detail": f"added {counts.get('added', 0)} of {request['artist_song_count']}; owned {counts.get('already_present', 0)}; failed {counts.get('failures', 0)}"})
+                result["finished_at"] = time.time()
+                atomic_json(results / path.name, result, mode=0o644)
+                with contextlib.suppress(FileNotFoundError): path.unlink()
+                processed += 1
+                continue
             items = request.get("requests") or [{"artist": request["artist"], "title": request["title"],
-                                                 "category": request.get("category"), "dry_run": request.get("dry_run", False)}]
+                                                 "category": request.get("category"), "dry_run": request.get("dry_run", False),
+                                                 "url": request.get("url"), "select_matches": request.get("select_matches", False),
+                                                 "selected_candidate": request.get("selected_candidate", False)}]
             result.update({"artist": items[0]["artist"], "title": items[0]["title"],
                            "requested_at": request.get("requested_at"), "dry_run": items[0]["dry_run"]})
             item_results = []
             for item in items:
                 item_result = {"artist": item["artist"], "title": item["title"], "dry_run": item["dry_run"]}
                 args = argparse.Namespace(dry_run=item["dry_run"], artist=item["artist"], title=item["title"],
-                                          category=item.get("category"), url=None, retry=False, candidate_limit=None,
-                                          song_limit=1, telegram_summary=False, wait_for_lock=True, report={})
+                                          category=item.get("category"), url=item.get("url"), retry=False, candidate_limit=None,
+                                          song_limit=1, telegram_summary=False, wait_for_lock=True, report={},
+                                          select_matches=item.get("select_matches", False),
+                                          selected_candidate=item.get("selected_candidate", False))
                 LOG.info("Processing song request %s: %s — %s", path.stem, item["artist"], item["title"])
                 try:
                     code = run(config, args)
@@ -1060,19 +1315,29 @@ def main():
     parser.add_argument("--retry", action="store_true", help="Retry one explicitly selected failed candidate; daily limits still apply")
     parser.add_argument("--candidate-limit", type=int, help="Lower the number of candidate checks for this invocation")
     parser.add_argument("--song-limit", type=int, help="Override this invocation's successful-download goal")
+    parser.add_argument("--youtube-search-results", type=int, metavar="COUNT",
+                        help="Override the number of YouTube results examined per search for this invocation")
+    parser.add_argument("--artist-songs", type=int, metavar="COUNT",
+                        help=f"Download up to COUNT verified songs by --artist (1-{ARTIST_BATCH_MAX_SONGS})")
     parser.add_argument("--telegram-summary", action="store_true", help="Send a Telegram summary after this run")
     parser.add_argument("--test-telegram-summary", action="store_true", help="Send a no-download Telegram delivery test")
     parser.add_argument("--process-requests", action="store_true", help="Run queued single-song requests from the request directory (used by music-discovery-request.path)")
     args = parser.parse_args()
-    if bool(args.artist) != bool(args.title) or (args.url and not args.artist):
+    if args.artist_songs is None and (bool(args.artist) != bool(args.title) or (args.url and not args.artist)):
         parser.error("artist/title must be supplied together; URL requires both")
+    if args.artist_songs is not None and (not args.artist or args.title or args.url):
+        parser.error("--artist-songs requires --artist and cannot be combined with --title or --url")
     if args.retry and not args.artist:
         parser.error("--retry requires an explicit artist/title")
     if args.candidate_limit is not None and args.candidate_limit < 1:
         parser.error("--candidate-limit must be positive")
     if args.song_limit is not None and args.song_limit < 1:
         parser.error("--song-limit must be positive")
-    config = json.loads(args.config.read_text())
+    if args.youtube_search_results is not None and args.youtube_search_results < 1:
+        parser.error("--youtube-search-results must be positive")
+    if args.artist_songs is not None and not 1 <= args.artist_songs <= ARTIST_BATCH_MAX_SONGS:
+        parser.error(f"--artist-songs must be 1-{ARTIST_BATCH_MAX_SONGS}")
+    config = load_config(args.config)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if args.process_requests:
         try:

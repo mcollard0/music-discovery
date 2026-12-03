@@ -13,6 +13,7 @@ from pathlib import Path
 
 import requests
 
+from config_loader import load_config
 from discover import atomic_json, ensure_media
 
 LOG = logging.getLogger("music-discovery-lyrics")
@@ -128,7 +129,7 @@ def main():
     parser.add_argument("--kick", action="store_true")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    config = json.loads(args.config.read_text())
+    config = load_config(args.config)
     try:
         return kick(config) if args.kick else bridge(config)
     except (OSError, ValueError, requests.RequestException) as exc:

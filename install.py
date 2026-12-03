@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Install this program and its system services; run with sudo."""
 import grp
-import json
 import os
 import pwd
 import stat
@@ -9,12 +8,14 @@ import subprocess
 import time
 from pathlib import Path
 
+from config_loader import load_config
+
 
 def main():
     if os.geteuid() != 0:
         raise SystemExit("Run: sudo python3 install.py")
     source = Path(__file__).resolve().parent
-    config = json.loads((source / "config.json").read_text())
+    config = load_config(source / "config.json")
     telegram_environment = Path(config["telegram_summary"]["environment_file"])
     if not telegram_environment.is_file():
         raise SystemExit(f"Telegram environment file is missing: {telegram_environment}")
